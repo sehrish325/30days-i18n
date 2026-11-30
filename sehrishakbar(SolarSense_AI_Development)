@@ -1,0 +1,941 @@
+STAGE 1 — ENVIRONMENT SETUP
+
+Import All Required Libraries
+# CELL 1: Import required libraries
+import os
+import sys
+import json
+import random
+import hashlib
+import copy
+import time
+from pathlib import Path
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from PIL import Image, ImageFile
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision import datasets, transforms, models
+
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    ConfusionMatrixDisplay,
+    accuracy_score,
+    precision_recall_fscore_support,
+)
+
+import kagglehub
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+print("✅ All libraries imported successfully.")
+
+Set Random Seeds & Select Device (GPU/CPU)
+
+# CELL 2: Set random seeds and select device
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+    DEVICE = torch.device("cuda")
+    print("✅ GPU available:", torch.cuda.get_device_name(0))
+else:
+    DEVICE = torch.device("cpu")
+    print("⚠️ GPU not available. Using CPU.")
+
+print("Selected device:", DEVICE)
+
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+Download Dataset using KaggleHub
+# CELL 3: Download Solar Panel Images dataset
+DATASET_ID = "pythonafroz/solar-panel-images"
+path = kagglehub.dataset_download(DATASET_ID)
+DATASET_PATH = Path(path)
+
+print("✅ Dataset downloaded successfully!")
+print("Dataset path:", DATASET_PATH)
+print("Path exists:", DATASET_PATH.exists())
+
+if not DATASET_PATH.exists():
+    raise FileNotFoundError("Dataset download path does not exist.")
+
+Create Project Output Folders
+# CELL 4: Create SolarSense AI output folders
+PROJECT_DIR = Path("/kaggle/working/SolarSenseAI")
+MODEL_DIR = PROJECT_DIR / "models"
+RESULT_DIR = PROJECT_DIR / "results"
+PREDICTION_DIR = PROJECT_DIR / "sample_images"
+
+for folder in [MODEL_DIR, RESULT_DIR, PREDICTION_DIR]:
+    folder.mkdir(parents=True, exist_ok=True)
+
+print("✅ Project folders created:")
+print(PROJECT_DIR)
+print(MODEL_DIR)
+print(RESULT_DIR)
+print(PREDICTION_DIR)
+
+
+STAGE 2 — DATASET INSPECTION
+
+Display Dataset Folder Structure
+# CELL 5: Inspect dataset folders
+for root, dirs, files in os.walk(DATASET_PATH):
+    level = len(Path(root).relative_to(DATASET_PATH).parts)
+    indent = "    " * level
+    print(f"{indent}{Path(root).name}/")
+    for filename in files[:5]:
+        print(f"{indent}    {filename}")
+
+dentify Image Files & Map Labels to Classes
+# CELL 6: Identify image files and map original labels
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+LABEL_MAP = {
+    "clean": "Clean",
+    "dusty": "Dusty",
+    "physical-damage": "Visibly_Damaged",
+    "physical_damage": "Visibly_Damaged",
+    "physical damage": "Visibly_Damaged",
+}
+
+def normalize_folder_name(name):
+    return name.strip().lower().replace("_", "-")
+
+records = []
+for image_path in DATASET_PATH.rglob("*"):
+    if not image_path.is_file():
+        continue
+    if image_path.suffix.lower() not in IMAGE_EXTENSIONS:
+        continue
+
+    final_label = None
+    for parent in image_path.parents:
+        normalized_name = normalize_folder_name(parent.name)
+        if normalized_name in LABEL_MAP:
+            final_label = LABEL_MAP[normalized_name]
+            break
+
+    if final_label is not None:
+        records.append({
+            "image_path": str(image_path),
+            "label": final_label,
+        })
+
+df = pd.DataFrame(records)
+print("✅ Total labeled images:", len(df))
+print("\nClass distribution:")
+display(df["label"].value_counts())
+
+
+Inspect All Original Folders (for verification)
+# CELL 7: Count images in every original folder
+all_image_records = []
+for image_path in DATASET_PATH.rglob("*"):
+    if image_path.is_file() and image_path.suffix.lower() in IMAGE_EXTENSIONS:
+        all_image_records.append({
+            "folder": image_path.parent.name,
+            "path": str(image_path)
+        })
+
+all_images_df = pd.DataFrame(all_image_records)
+print("All image files:", len(all_images_df))
+print("\nOriginal folder counts:")
+display(
+    all_images_df["folder"]
+    .value_counts()
+    .rename_axis("Original folder")
+    .to_frame("Number of images")
+)
+
+
+Verify Image Readability & Remove Corrupted Images
+# CELL 8: Verify image readability
+valid_records = []
+corrupted_records = []
+
+for _, row in df.iterrows():
+    image_path = row["image_path"]
+    try:
+        with Image.open(image_path) as img:
+            img.verify()
+
+        with Image.open(image_path) as img:
+            width, height = img.size
+
+        if width < 32 or height < 32:
+            corrupted_records.append({
+                "path": image_path,
+                "reason": "Image dimensions too small"
+            })
+            continue
+
+        valid_records.append({
+            **row.to_dict(),
+            "width": width,
+            "height": height
+        })
+    except Exception as error:
+        corrupted_records.append({
+            "path": image_path,
+            "reason": str(error)
+        })
+
+df = pd.DataFrame(valid_records).reset_index(drop=True)
+print("✅ Valid images:", len(df))
+print("⚠️ Corrupted images:", len(corrupted_records))
+
+Visualize Class Distribution (Bar Chart)
+# CELL 9: Plot class distribution
+class_counts = df["label"].value_counts().sort_index()
+
+plt.figure(figsize=(9, 5))
+class_counts.plot(kind="bar", color="skyblue", edgecolor="black")
+plt.title("SolarSense AI — Class Distribution")
+plt.xlabel("Class")
+plt.ylabel("Number of Images")
+plt.xticks(rotation=20)
+plt.grid(axis="y", alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+print(class_counts)
+
+Display Sample Images from Each Class
+# CELL 10: Display sample images from each class
+classes = sorted(df["label"].unique())
+
+fig, axes = plt.subplots(
+    nrows=len(classes),
+    ncols=3,
+    figsize=(12, 4 * len(classes))
+)
+
+if len(classes) == 1:
+    axes = np.array([axes])
+
+for row_index, class_name in enumerate(classes):
+    class_rows = df[df["label"] == class_name]
+    samples = class_rows.sample(
+        n=min(3, len(class_rows)),
+        random_state=SEED
+    )
+
+    for col_index, (_, sample) in enumerate(samples.iterrows()):
+        image = Image.open(sample["image_path"]).convert("RGB")
+        axes[row_index, col_index].imshow(image)
+        axes[row_index, col_index].set_title(class_name)
+        axes[row_index, col_index].axis("off")
+
+    for col_index in range(len(samples), 3):
+        axes[row_index, col_index].axis("off")
+
+plt.tight_layout()
+plt.show()
+
+
+STAGE 3 — DATASET SPLITTING
+
+Remove Exact Duplicate Images
+# CELL 11: Calculate image hashes and remove exact duplicates
+def calculate_sha256(file_path):
+    sha = hashlib.sha256()
+    with open(file_path, "rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+df["image_hash"] = df["image_path"].apply(calculate_sha256)
+before_count = len(df)
+
+conflicts = df.groupby("image_hash")["label"].nunique()
+conflicting_hashes = conflicts[conflicts > 1]
+
+if len(conflicting_hashes) > 0:
+    raise ValueError(
+        "Identical images have different labels. "
+        "Please review these labels before training."
+    )
+
+df = df.drop_duplicates(subset="image_hash").reset_index(drop=True)
+
+print("Images before duplicate removal:", before_count)
+print("Images after duplicate removal:", len(df))
+print("Exact duplicates removed:", before_count - len(df))
+
+Check Minimum Images per Class
+# CELL 12: Check minimum class counts
+class_counts = df["label"].value_counts()
+print(class_counts)
+
+if len(class_counts) != 3:
+    raise ValueError(
+        "Expected three selected classes: Clean, Dusty, Visibly_Damaged."
+    )
+
+if class_counts.min() < 10:
+    raise ValueError(
+        "At least one class has fewer than 10 images. "
+        "Collect more correctly labelled images before splitting."
+    )
+
+print("✅ Class-count check passed.")
+
+Create Train / Validation / Test Splits (70/15/15)
+# CELL 13: Stratified 70/15/15 split
+train_df, temporary_df = train_test_split(
+    df,
+    test_size=0.30,
+    random_state=SEED,
+    stratify=df["label"]
+)
+
+val_df, test_df = train_test_split(
+    temporary_df,
+    test_size=0.50,
+    random_state=SEED,
+    stratify=temporary_df["label"]
+)
+
+train_df = train_df.reset_index(drop=True)
+val_df = val_df.reset_index(drop=True)
+test_df = test_df.reset_index(drop=True)
+
+print("Training images:", len(train_df))
+print("Validation images:", len(val_df))
+print("Testing images:", len(test_df))
+
+print("\nTraining distribution:")
+display(train_df["label"].value_counts())
+print("\nValidation distribution:")
+display(val_df["label"].value_counts())
+print("\nTesting distribution:")
+display(test_df["label"].value_counts())
+
+Save Split CSV Files
+# CELL 14: Save dataset splits
+train_df.to_csv(RESULT_DIR / "train.csv", index=False)
+val_df.to_csv(RESULT_DIR / "validation.csv", index=False)
+test_df.to_csv(RESULT_DIR / "test.csv", index=False)
+
+print("✅ Train, validation and test CSV files saved.")
+
+
+STAGE 4 — IMAGE PREPROCESSING
+
+Define Image Transformations
+# CELL 15: Define image transformations
+IMAGE_SIZE = 224
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+train_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.RandomRotation(degrees=10),
+    transforms.ColorJitter(
+        brightness=0.10,
+        contrast=0.10,
+        saturation=0.05
+    ),
+    transforms.ToTensor(),
+    transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+])
+
+evaluation_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+])
+
+print("✅ Image transformations defined.")
+
+Create Custom PyTorch Dataset Class
+# CELL 16: Create PyTorch dataset class
+CLASS_NAMES = sorted(df["label"].unique())
+class_to_index = {
+    class_name: index
+    for index, class_name in enumerate(CLASS_NAMES)
+}
+
+print("Class mapping:", class_to_index)
+
+class SolarPanelDataset(Dataset):
+    def __init__(self, dataframe, transform=None):
+        self.dataframe = dataframe.reset_index(drop=True)
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.dataframe)
+
+    def __getitem__(self, index):
+        row = self.dataframe.iloc[index]
+        image_path = row["image_path"]
+        label = class_to_index[row["label"]]
+
+        image = Image.open(image_path).convert("RGB")
+        if self.transform:
+            image = self.transform(image)
+
+        return image, label
+
+Create DataLoaders (Train + Validation)
+# CELL 17: Create training, validation and test DataLoaders
+BATCH_SIZE = 32
+
+train_dataset = SolarPanelDataset(train_df, transform=train_transform)
+val_dataset = SolarPanelDataset(val_df, transform=evaluation_transform)
+test_dataset = SolarPanelDataset(test_df, transform=evaluation_transform)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    num_workers=2,
+    pin_memory=(DEVICE.type == "cuda")
+)
+
+val_loader = DataLoader(
+    val_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=2,
+    pin_memory=(DEVICE.type == "cuda")
+)
+
+print("✅ DataLoaders created.")
+print("Train batches:", len(train_loader))
+print("Val batches:", len(val_loader))
+
+Verify One Training Batch
+# CELL 18: Verify image and label tensors
+images, labels = next(iter(train_loader))
+print("Image tensor shape:", images.shape)
+print("Label tensor shape:", labels.shape)
+print("Labels in batch:", labels[:10].tolist())
+
+assert images.shape[1:] == (3, IMAGE_SIZE, IMAGE_SIZE)
+print("✅ DataLoader verification successful.")
+
+
+
+STAGE 5 — BUILD & TRAIN RESNET18 MODEL
+
+Load Pretrained ResNet18 & Replace Final Layer
+# CELL 19: Load ResNet18 model
+NUM_CLASSES = len(CLASS_NAMES)
+
+try:
+    weights = models.ResNet18_Weights.DEFAULT
+    model = models.resnet18(weights=weights)
+    print("✅ Pretrained ResNet18 weights loaded.")
+except Exception as error:
+    print("⚠️ Could not download pretrained weights:", error)
+    print("Using randomly initialized ResNet18 instead.")
+    print("For transfer learning, enable Kaggle Internet and rerun this cell.")
+    model = models.resnet18(weights=None)
+
+input_features = model.fc.in_features
+model.fc = nn.Linear(input_features, NUM_CLASSES)
+model = model.to(DEVICE)
+
+print("Number of output classes:", NUM_CLASSES)
+print("Classes:", CLASS_NAMES)
+
+
+Define Loss Function, Optimizer & Scheduler
+# CELL 20: Define class weights, loss and optimizer
+train_counts = train_df["label"].value_counts()
+
+class_weights = []
+for class_name in CLASS_NAMES:
+    class_weights.append(
+        len(train_df) / (NUM_CLASSES * train_counts[class_name])
+    )
+
+class_weights = torch.tensor(class_weights, dtype=torch.float32).to(DEVICE)
+
+criterion = nn.CrossEntropyLoss(weight=class_weights)
+
+optimizer = torch.optim.AdamW(
+    model.parameters(),
+    lr=0.0001,
+    weight_decay=0.0001
+)
+
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer,
+    mode="min",
+    factor=0.5,
+    patience=2
+)
+
+print("Class weights:", class_weights)
+
+Define Training & Validation Epoch Functions
+# CELL 21: Define one-epoch training and evaluation functions
+def train_one_epoch(model, loader, criterion, optimizer, device):
+    model.train()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+
+    for images, labels in loader:
+        images = images.to(device)
+        labels = labels.to(device)
+
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item() * images.size(0)
+        predictions = outputs.argmax(dim=1)
+        correct += (predictions == labels).sum().item()
+        total += labels.size(0)
+
+    return running_loss / total, correct / total
+
+
+def evaluate_one_epoch(model, loader, criterion, device):
+    model.eval()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+
+    with torch.no_grad():
+        for images, labels in loader:
+            images = images.to(device)
+            labels = labels.to(device)
+
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+
+            running_loss += loss.item() * images.size(0)
+            predictions = outputs.argmax(dim=1)
+            correct += (predictions == labels).sum().item()
+            total += labels.size(0)
+
+    return running_loss / total, correct / total
+
+print("✅ Training functions defined.")
+
+Train the Model (10 Epochs)
+# CELL 22: Train SolarSense AI
+EPOCHS = 10
+history = {
+    "train_loss": [],
+    "val_loss": [],
+    "train_accuracy": [],
+    "val_accuracy": []
+}
+
+best_val_loss = float("inf")
+best_model_state = None
+
+for epoch in range(EPOCHS):
+    start_time = time.time()
+
+    train_loss, train_acc = train_one_epoch(
+        model, train_loader, criterion, optimizer, DEVICE
+    )
+    val_loss, val_acc = evaluate_one_epoch(
+        model, val_loader, criterion, DEVICE
+    )
+    scheduler.step(val_loss)
+
+    history["train_loss"].append(train_loss)
+    history["val_loss"].append(val_loss)
+    history["train_accuracy"].append(train_acc)
+    history["val_accuracy"].append(val_acc)
+
+    if val_loss < best_val_loss:
+        best_val_loss = val_loss
+        best_model_state = copy.deepcopy(model.state_dict())
+
+    duration = time.time() - start_time
+    print(
+        f"Epoch {epoch+1}/{EPOCHS} | "
+        f"Train Loss: {train_loss:.4f} | Train Acc: {train_acc:.4f} | "
+        f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.4f} | "
+        f"Time: {duration:.1f}s"
+    )
+
+# Load best model
+if best_model_state is not None:
+    model.load_state_dict(best_model_state)
+    print("\n✅ Best model loaded (lowest validation loss).")
+
+Plot Training & Validation Curves
+# CELL 23: Plot training history
+epochs_range = range(1, len(history["train_loss"]) + 1)
+
+plt.figure(figsize=(14, 5))
+
+plt.subplot(1, 2, 1)
+plt.plot(epochs_range, history["train_loss"], marker="o", label="Training")
+plt.plot(epochs_range, history["val_loss"], marker="o", label="Validation")
+plt.title("Training and Validation Loss")
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+plt.legend()
+plt.grid(alpha=0.3)
+
+plt.subplot(1, 2, 2)
+plt.plot(epochs_range, history["train_accuracy"], marker="o", label="Training")
+plt.plot(epochs_range, history["val_accuracy"], marker="o", label="Validation")
+plt.title("Training and Validation Accuracy")
+plt.xlabel("Epoch")
+plt.ylabel("Accuracy")
+plt.legend()
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+plt.savefig(RESULT_DIR / "training_curves.png", dpi=150)
+plt.show()
+
+
+STAGE 6 — EVALUATE MODEL Generate Test Set Predictions
+# CELL 24: Predict on the test set
+test_loader = DataLoader(
+    test_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=2,
+    pin_memory=(DEVICE.type == "cuda")
+)
+
+model.eval()
+all_predictions = []
+all_true_labels = []
+all_probabilities = []
+
+with torch.no_grad():
+    for images, labels in test_loader:
+        images = images.to(DEVICE)
+        outputs = model(images)
+        probabilities = torch.softmax(outputs, dim=1)
+        predictions = outputs.argmax(dim=1)
+
+        all_predictions.extend(predictions.cpu().numpy())
+        all_true_labels.extend(labels.numpy())
+        all_probabilities.extend(probabilities.cpu().numpy())
+
+all_predictions = np.array(all_predictions)
+all_true_labels = np.array(all_true_labels)
+all_probabilities = np.array(all_probabilities)
+
+print("✅ Test predictions completed.")
+print("Number of test images:", len(all_true_labels))
+
+Calculate Accuracy, Precision, Recall & F1
+# CELL 25: Classification report
+print(
+    classification_report(
+        all_true_labels,
+        all_predictions,
+        labels=list(range(NUM_CLASSES)),
+        target_names=CLASS_NAMES,
+        zero_division=0
+    )
+)
+
+test_accuracy = accuracy_score(all_true_labels, all_predictions)
+precision, recall, f1, _ = precision_recall_fscore_support(
+    all_true_labels,
+    all_predictions,
+    average="macro",
+    zero_division=0
+)
+
+print("\nOverall Test Metrics")
+print("--------------------")
+print(f"Accuracy:  {test_accuracy:.4f}")
+print(f"Precision: {precision:.4f}")
+print(f"Recall:    {recall:.4f}")
+print(f"F1-score:  {f1:.4f}")
+
+Plot Confusion Matrix
+# CELL 26: Plot confusion matrix
+cm = confusion_matrix(
+    all_true_labels,
+    all_predictions,
+    labels=list(range(NUM_CLASSES))
+)
+
+disp = ConfusionMatrixDisplay(
+    confusion_matrix=cm,
+    display_labels=CLASS_NAMES
+)
+
+fig, ax = plt.subplots(figsize=(8, 6))
+disp.plot(ax=ax, cmap="Blues", values_format="d")
+plt.title("SolarSense AI — Test Confusion Matrix")
+plt.tight_layout()
+plt.savefig(RESULT_DIR / "confusion_matrix.png", dpi=150)
+plt.show()
+
+Save Evaluation Metrics to sehrish
+# CELL 27: Save evaluation metrics
+metrics = {
+    "test_accuracy": float(test_accuracy),
+    "macro_precision": float(precision),
+    "macro_recall": float(recall),
+    "macro_f1": float(f1),
+    "number_of_test_images": int(len(test_df)),
+    "class_names": CLASS_NAMES
+}
+
+with open(RESULT_DIR / "evaluation_metrics.sehrish", "w") as file:
+    json.dump(metrics, file, indent=4)
+
+print("✅ Evaluation metrics saved.")
+print(metrics)
+
+
+
+STAGE 7 — SAVE FINAL MODEL
+
+Save Complete Model Package (.pth)
+# CELL 28: Save complete SolarSense AI model package
+MODEL_PACKAGE = {
+    "model_name": "ResNet18",
+    "model_state_dict": model.state_dict(),
+    "class_names": CLASS_NAMES,
+    "class_to_index": class_to_index,
+    "image_size": IMAGE_SIZE,
+    "imagenet_mean": IMAGENET_MEAN,
+    "imagenet_std": IMAGENET_STD,
+    "test_metrics": metrics
+}
+
+MODEL_PACKAGE_PATH = MODEL_DIR / "solarsense_ai_model.pth"
+torch.save(MODEL_PACKAGE, MODEL_PACKAGE_PATH)
+
+with open(MODEL_DIR / "class_names.json", "w") as file:
+    json.dump(CLASS_NAMES, file, indent=4)
+
+print("✅ Model package saved successfully!")
+print("Model path:", MODEL_PACKAGE_PATH)
+print("File size (MB):", round(MODEL_PACKAGE_PATH.stat().st_size / (1024 * 1024), 2))
+
+Save Training History CSV
+# CELL 29: Save training history
+history_df = pd.DataFrame(history)
+history_df.to_csv(RESULT_DIR / "training_history.csv", index=False)
+
+print("✅ Training history saved.")
+display(history_df)
+
+
+STAGE 8 — TEST ON NEW IMAGE
+
+Define Single-Image Prediction Function
+# CELL 30: Define single-image prediction function
+inference_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+])
+
+def predict_solar_panel(image_path, model=model):
+    image_path = Path(image_path)
+    if not image_path.exists():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    image = Image.open(image_path).convert("RGB")
+    input_tensor = inference_transform(image).unsqueeze(0).to(DEVICE)
+
+    model.eval()
+    with torch.no_grad():
+        output = model(input_tensor)
+        probabilities = torch.softmax(output, dim=1)[0]
+        predicted_index = probabilities.argmax().item()
+
+    predicted_class = CLASS_NAMES[predicted_index]
+    confidence = probabilities[predicted_index].item()
+
+    probability_dict = {
+        CLASS_NAMES[i]: float(probabilities[i].item())
+        for i in range(NUM_CLASSES)
+    }
+
+    return {
+        "predicted_class": predicted_class,
+        "confidence": confidence,
+        "probabilities": probability_dict
+    }
+
+print("✅ Prediction function ready.")
+
+
+Test Prediction on One Test Image
+# CELL 31: Select one test image and predict
+test_sample = test_df.sample(n=1, random_state=SEED).iloc[0]
+TEST_IMAGE_PATH = test_sample["image_path"]
+
+result = predict_solar_panel(TEST_IMAGE_PATH)
+
+print("Image:", TEST_IMAGE_PATH)
+print("Actual class:", test_sample["label"])
+print("Predicted class:", result["predicted_class"])
+print("Confidence:", f"{result['confidence']:.2%}")
+print("\nClass probabilities:")
+for class_name, probability in result["probabilities"].items():
+    print(f"{class_name}: {probability:.2%}")
+
+plt.figure(figsize=(6, 5))
+plt.imshow(Image.open(TEST_IMAGE_PATH).convert("RGB"))
+plt.title(
+    f"Prediction: {result['predicted_class']}\n"
+    f"Confidence: {result['confidence']:.2%}"
+)
+plt.axis("off")
+plt.show()
+
+Run Predictions on All Test Images
+# CELL 32: Run predictions on multiple test images
+prediction_records = []
+
+for _, row in test_df.iterrows():
+    result = predict_solar_panel(row["image_path"])
+    prediction_records.append({
+        "image_path": row["image_path"],
+        "actual_class": row["label"],
+        "predicted_class": result["predicted_class"],
+        "confidence": result["confidence"]
+    })
+
+prediction_df = pd.DataFrame(prediction_records)
+prediction_df["correct"] = (
+    prediction_df["actual_class"] == prediction_df["predicted_class"]
+)
+
+display(prediction_df.head(15))
+prediction_df.to_csv(RESULT_DIR / "test_predictions.csv", index=False)
+
+print("\nPrediction accuracy:", prediction_df["correct"].mean())
+
+
+
+STAGE 9 — PACKAGE FILES FOR DOWNLOAD List All Generated Files
+# CELL 33: List all saved project files
+print("SolarSense AI generated files:\n")
+for root, dirs, files in os.walk(PROJECT_DIR):
+    for filename in files:
+        file_path = Path(root) / filename
+        print(
+            file_path.relative_to(PROJECT_DIR),
+            "|",
+            round(file_path.stat().st_size / 1024, 2),
+            "KB"
+        )
+
+Create ZIP of All Outputs
+# CELL 34: Package project outputs
+import shutil
+
+ZIP_PATH = "/kaggle/working/SolarSenseAI_Results"
+shutil.make_archive(ZIP_PATH, "zip", root_dir=PROJECT_DIR)
+
+print("✅ Project output ZIP created:")
+print(ZIP_PATH + ".zip")
+
+
+STAGE 10 — CREATE STREAMLIT APP
+
+Generate app.py + requirements.txt
+# CELL 35: Create Streamlit application and requirements file
+APP_CODE = r'''
+import streamlit as st
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
+from PIL import Image
+import json
+
+st.set_page_config(page_title="SolarSense AI", page_icon="☀️", layout="centered")
+st.title("☀️ SolarSense AI")
+st.subheader("AI-Powered Solar Panel Inspection Assistant")
+st.write("Upload a solar-panel image to screen its visible surface condition.")
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+MODEL_PATH = "solarsense_ai_model.pth"
+
+@st.cache_resource
+def load_model():
+    package = torch.load(MODEL_PATH, map_location=DEVICE)
+    model = models.resnet18(weights=None)
+    model.fc = nn.Linear(model.fc.in_features, len(package["class_names"]))
+    model.load_state_dict(package["model_state_dict"])
+    model = model.to(DEVICE)
+    model.eval()
+    return model, package
+
+model, package = load_model()
+CLASS_NAMES = package["class_names"]
+IMAGE_SIZE = package["image_size"]
+MEAN = package["imagenet_mean"]
+STD = package["imagenet_std"]
+
+transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD)
+])
+
+uploaded_file = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png"])
+
+if uploaded_file is not None:
+    image = Image.open(uploaded_file).convert("RGB")
+    st.image(image, caption="Uploaded Image", use_column_width=True)
+
+    tensor = transform(image).unsqueeze(0).to(DEVICE)
+    with torch.no_grad():
+        output = model(tensor)
+        probs = torch.softmax(output, dim=1)[0]
+
+    pred_idx = probs.argmax().item()
+    pred_class = CLASS_NAMES[pred_idx]
+    confidence = probs[pred_idx].item()
+
+    st.success(f"Prediction: **{pred_class}**  (Confidence: {confidence:.2%})")
+
+    st.write("### Class Probabilities")
+    for i, cname in enumerate(CLASS_NAMES):
+        st.progress(float(probs[i].item()), text=f"{cname}: {probs[i].item():.2%}")
+
+    suggestions = {
+        "Clean": "Panel looks clean. Routine monitoring is enough.",
+        "Dusty": "Panel appears dusty. Schedule cleaning to maintain efficiency.",
+        "Visibly_Damaged": "Visible damage detected. Arrange a professional inspection.",
+    }
+    st.info(suggestions.get(pred_class, "Monitor panel condition regularly."))
+'''
+
+REQUIREMENTS = """streamlit
+torch
+torchvision
+pillow
+numpy
+"""
+
+with open(PROJECT_DIR / "app.py", "w") as f:
+    f.write(APP_CODE)
+
+with open(PROJECT_DIR / "requirements.txt", "w") as f:
+    f.write(REQUIREMENTS)
+
+print("✅ app.py and requirements.txt created inside:", PROJECT_DIR)
