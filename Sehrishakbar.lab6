@@ -1,0 +1,460 @@
+IMPORT ALL LIBRARIES
+# Cell 1: Imports
+import os, hashlib, random
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from PIL import Image
+
+import torch
+import torch.nn as nn
+import torchvision.transforms as T
+from torchvision import models
+from torch.utils.data import Dataset, DataLoader
+
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import (roc_curve, confusion_matrix,
+                             f1_score, classification_report)
+
+# Reproducibility
+SEED = 42
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("Device:", device)
+
+
+from pathlib import Path
+import pandas as pd
+
+DATA_ROOT = Path("/kaggle/input/datasets/paultimothymooney/chest-xray-pneumonia/chest_xray")
+
+rows = []
+
+for label_name in ["NORMAL", "PNEUMONIA"]:
+    folder = DATA_ROOT / "train" / label_name
+
+    if not folder.exists():
+        print(f"Folder not found: {folder}")
+        continue
+
+    for f in folder.glob("*"):
+        if f.is_file() and f.suffix.lower() in [".jpeg", ".jpg", ".png"]:
+            rows.append({
+                "file": str(f),
+                "label": 0 if label_name == "NORMAL" else 1,
+                "label_name": label_name,
+                "filename": f.name
+            })
+
+df = pd.DataFrame(
+    rows,
+    columns=["file", "label", "label_name", "filename"]
+)
+
+df["group"] = df["filename"].str.extract(
+    r"(person\d+|IM-\d+)",
+    expand=False
+)
+
+print("Total images:", len(df))
+print("\nClass distribution:")
+print(df["label_name"].value_counts())
+
+print("\nUnique patient groups:", df["group"].nunique())
+print("Missing groups:", df["group"].isna().sum())
+
+display(df.head())
+
+
+print(df[df['group'].isna()]['filename'].head(10).tolist())
+
+
+
+# Cell 3: Class imbalance
+counts = df['label_name'].value_counts()
+imbalance = counts.max() / counts.min()
+print(counts)
+print(f"Imbalance ratio: {imbalance:.2f}:1")
+
+
+# Cell 4: Image properties (sample 100)
+sample = df.sample(100, random_state=SEED)
+sizes, modes = [], []
+for f in sample['file']:
+    im = Image.open(f)
+    sizes.append(im.size)
+    modes.append(im.mode)
+
+print("Modes:", set(modes))
+print("Min size:", min(sizes))
+print("Max size:", max(sizes))
+print("Unique sizes (first 5):", list(set(sizes))[:5])
+
+
+# Cell 5: Exact duplicates
+def md5(path):
+    return hashlib.md5(open(path, 'rb').read()).hexdigest()
+
+df['md5'] = df['file'].apply(md5)
+dups = df[df.duplicated('md5', keep=False)]
+print(f"Exact duplicate images: {len(dups)}")
+if len(dups) > 0:
+    print(dups[['file', 'md5']].head())
+
+
+
+# Cell 6: Near-duplicates via fingerprints
+def fingerprint(path):
+    im = Image.open(path).convert('L').resize((32, 32))
+    a = np.asarray(im, dtype=np.float32)
+    z = (a - a.mean()) / (a.std() + 1e-8)
+    return z.flatten()
+
+# Compare 150 random images
+sample = df.sample(150, random_state=SEED).reset_index(drop=True)
+fps = [fingerprint(f) for f in sample['file']]
+
+
+pairs = []
+for i in range(len(fps)):
+    for j in range(i+1, len(fps)):
+        d = np.mean(np.abs(fps[i] - fps[j]))
+        if d < 0.10:
+            pairs.append((sample['file'][i], sample['file'][j], d))
+
+print(f"Near-duplicate pairs (d<0.10): {len(pairs)}")
+for p in pairs[:5]:
+    print(f"  d={p[2]:.4f}  {Path(p[0]).name}  <->  {Path(p[1]).name}")
+
+
+
+if pairs:
+    fig, ax = plt.subplots(1, 2, figsize=(8, 4))
+    ax[0].imshow(Image.open(pairs[0][0]), cmap='gray'); ax[0].set_title("Image A")
+    ax[1].imshow(Image.open(pairs[0][1]), cmap='gray'); ax[1].set_title("Image B")
+    plt.show()
+
+
+
+# Cell 7: Stratified Group Split by patient
+sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+tr_idx, va_idx = next(sgkf.split(df, df['label'], df['group']))
+
+train_df = df.iloc[tr_idx].reset_index(drop=True)
+val_df   = df.iloc[va_idx].reset_index(drop=True)
+
+# Verify NO shared patients
+shared = set(train_df['group']) & set(val_df['group'])
+print(f"Shared groups: {len(shared)}   (MUST be 0)")
+print(f"Train: {len(train_df)}  |  Val: {len(val_df)}")
+print("Train dist:", train_df['label_name'].value_counts().to_dict())
+print("Val dist:  ", val_df['label_name'].value_counts().to_dict())
+
+
+print(train_df[train_df['group'].isna()].shape)
+
+
+
+# Cell 8: Compute class weights
+y_train = train_df['label'].values
+K = 2
+N = len(y_train)
+counts_arr = np.bincount(y_train)   # [1073, 3099]
+
+class_weights = N / (K * counts_arr)
+print("Class counts:", counts_arr)
+print("Class weights:", class_weights)
+# Expected: [1.945, 0.673]
+
+weight_tensor = torch.tensor(class_weights, dtype=torch.float32)
+
+
+
+# Cell 9: Transforms
+IMG_SIZE = 224
+
+train_tf = T.Compose([
+    T.Grayscale(num_output_channels=3),
+    T.Resize((IMG_SIZE, IMG_SIZE)),
+    T.RandomHorizontalFlip(),
+    T.RandomRotation(10),
+    T.ColorJitter(brightness=0.2, contrast=0.2),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225]),
+])
+
+val_tf = T.Compose([
+    T.Grayscale(num_output_channels=3),
+    T.Resize((IMG_SIZE, IMG_SIZE)),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225]),
+])
+
+
+
+# Cell 10: Dataset class
+class ChestDataset(Dataset):
+    def __init__(self, df, transform):
+        self.df = df.reset_index(drop=True)
+        self.tf = transform
+    def __len__(self):
+        return len(self.df)
+    def __getitem__(self, i):
+        row = self.df.iloc[i]
+        img = Image.open(row['file']).convert('L')
+        return self.tf(img), int(row['label']), row['file']
+
+
+
+# Cell 11: DataLoaders
+train_ds = ChestDataset(train_df, train_tf)
+val_ds   = ChestDataset(val_df,   val_tf)
+
+train_loader = DataLoader(train_ds, batch_size=32, shuffle=True,  num_workers=2)
+val_loader   = DataLoader(val_ds,   batch_size=32, shuffle=False, num_workers=2)
+
+print("Train batches:", len(train_loader))
+print("Val batches:  ", len(val_loader))
+
+
+
+
+# Cell 12: ResNet-18 with 2 output classes
+model = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+model.fc = nn.Linear(model.fc.in_features, 2)
+model = model.to(device)
+
+criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device))
+
+# Phase A: freeze everything except classifier
+for p in model.parameters():
+    p.requires_grad = False
+for p in model.fc.parameters():
+    p.requires_grad = True
+
+optimizer = torch.optim.Adam(model.fc.parameters(), lr=1e-3)
+
+
+
+# Cell 13: Train/eval loop
+def run_epoch(model, loader, criterion, optimizer=None):
+    training = optimizer is not None
+    model.train() if training else model.eval()
+    total_loss, preds, targets = 0.0, [], []
+    with torch.set_grad_enabled(training):
+        for x, y, _ in loader:
+            x, y = x.to(device), y.to(device)
+            logits = model(x)
+            loss = criterion(logits, y)
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            total_loss += loss.item() * x.size(0)
+            preds   += logits.argmax(1).detach().cpu().tolist()
+            targets += y.cpu().tolist()
+    macro_f1 = f1_score(targets, preds, average='macro')
+    return total_loss / len(targets), macro_f1
+
+
+
+# Cell 14: Phase A — train head only
+EPOCHS_A = 4
+best_f1, best_state = -1, None
+
+for epoch in range(EPOCHS_A):
+    tr_loss, tr_f1 = run_epoch(model, train_loader, criterion, optimizer)
+    va_loss, va_f1 = run_epoch(model, val_loader,   criterion)
+    print(f"[A] Ep {epoch+1}: tr_loss={tr_loss:.4f} tr_f1={tr_f1:.3f} "
+          f"| va_loss={va_loss:.4f} va_f1={va_f1:.3f}")
+    if va_f1 > best_f1:
+        best_f1 = va_f1
+        best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        print(f"   ⭐ new best val macro-F1 = {best_f1:.4f}")
+
+
+
+# Cell 15: Phase B — unfreeze layer4
+for p in model.layer4.parameters():
+    p.requires_grad = True
+
+optimizer = torch.optim.Adam(
+    filter(lambda p: p.requires_grad, model.parameters()),
+    lr=1e-4
+)
+
+EPOCHS_B = 3
+for epoch in range(EPOCHS_B):
+    tr_loss, tr_f1 = run_epoch(model, train_loader, criterion, optimizer)
+    va_loss, va_f1 = run_epoch(model, val_loader,   criterion)
+    print(f"[B] Ep {epoch+1}: tr_loss={tr_loss:.4f} tr_f1={tr_f1:.3f} "
+          f"| va_loss={va_loss:.4f} va_f1={va_f1:.3f}")
+    if va_f1 > best_f1:
+        best_f1 = va_f1
+        best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        print(f"   ⭐ new best val macro-F1 = {best_f1:.4f}")
+
+# Load best
+model.load_state_dict(best_state)
+print(f"\nFinal best val macro-F1: {best_f1:.4f}")
+
+
+
+
+# Cell 16: Get val probabilities
+model.eval()
+val_probs, val_labels = [], []
+with torch.no_grad():
+    for x, y, _ in val_loader:
+        x = x.to(device)
+        probs = torch.softmax(model(x), dim=1)[:, 1].cpu().numpy()
+        val_probs += probs.tolist()
+        val_labels += y.tolist()
+
+val_probs  = np.array(val_probs)
+val_labels = np.array(val_labels)
+print("Val shape:", val_probs.shape)
+
+
+
+# Cell 17: Pick threshold for recall >= 0.95 on VALIDATION
+fpr, tpr, thr = roc_curve(val_labels, val_probs)
+valid_thr = thr[tpr >= 0.95]
+t_star = valid_thr.max() if len(valid_thr) else 0.5
+print(f"Chosen threshold (recall>=0.95): {t_star:.4f}")
+
+# Show validation metrics at this threshold
+val_pred = (val_probs >= t_star).astype(int)
+cm = confusion_matrix(val_labels, val_pred)
+tn, fp, fn, tp = cm.ravel()
+print(f"Val  Sens={tp/(tp+fn):.3f}  Spec={tn/(tn+fp):.3f}  "
+      f"PPV={tp/(tp+fp):.3f}")
+
+
+# Cell 18: Load test folder (with patient groups too)
+test_rows = []
+for label_name in ["NORMAL", "PNEUMONIA"]:
+    for f in (DATA_ROOT / "test" / label_name).glob("*.jpeg"):
+        test_rows.append({
+            "file": str(f),
+            "label": 0 if label_name == "NORMAL" else 1,
+            "filename": f.name,
+        })
+test_df = pd.DataFrame(test_rows)
+test_df['group'] = test_df['filename'].str.extract(r'(person\d+|IM-\d+)')[0]
+print("Test size:", len(test_df))
+print(test_df['label'].value_counts().to_dict())
+
+
+
+# Cell 19: Test predictions (ONCE)
+test_ds = ChestDataset(test_df, val_tf)    # same val transform
+test_loader = DataLoader(test_ds, batch_size=32, shuffle=False)
+
+test_probs, test_labels = [], []
+with torch.no_grad():
+    for x, y, _ in test_loader:
+        x = x.to(device)
+        probs = torch.softmax(model(x), dim=1)[:, 1].cpu().numpy()
+        test_probs += probs.tolist()
+        test_labels += y.tolist()
+
+test_probs  = np.array(test_probs)
+test_labels = np.array(test_labels)
+
+
+
+
+# Cell 20: Apply t_star (from validation!)
+test_pred = (test_probs >= t_star).astype(int)
+
+cm = confusion_matrix(test_labels, test_pred)
+tn, fp, fn, tp = cm.ravel()
+
+sens = tp / (tp + fn)
+spec = tn / (tn + fp)
+ppv  = tp / (tp + fp)
+macro_f1 = f1_score(test_labels, test_pred, average='macro')
+
+print("=== TEST RESULTS (evaluated once) ===")
+print(f"Sensitivity: {sens:.3f}")
+print(f"Specificity: {spec:.3f}")
+print(f"PPV:         {ppv:.3f}")
+print(f"Macro-F1:    {macro_f1:.3f}")
+print("\nConfusion matrix:\n", cm)
+
+
+# Cell 21: PPV at different prevalences
+for prev in [0.625, 0.20, 0.05]:
+    ppv_p = (sens * prev) / (sens * prev + (1 - spec) * (1 - prev))
+    print(f"Prevalence {prev:.1%}  →  PPV = {ppv_p:.3f}")
+
+
+
+# Cell 22: Grad-CAM class
+class GradCAM:
+    def __init__(self, model, target_layer):
+        self.model = model
+        self.acts = None
+        self.grads = None
+        target_layer.register_forward_hook(self._save_act)
+        target_layer.register_full_backward_hook(self._save_grad)
+
+    def _save_act(self, m, i, o):
+        self.acts = o.detach()
+
+    def _save_grad(self, m, gi, go):
+        self.grads = go[0].detach()
+
+    def generate(self, x, class_idx):
+        logits = self.model(x)
+        self.model.zero_grad()
+        logits[0, class_idx].backward()
+        alpha = self.grads.mean(dim=[2, 3], keepdim=True)
+        cam = torch.relu((alpha * self.acts).sum(dim=1, keepdim=True))
+        cam = torch.nn.functional.interpolate(
+            cam, x.shape[2:], mode='bilinear', align_corners=False)
+        cam = cam.squeeze().cpu().numpy()
+        cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+        return cam
+
+
+
+# Cell 23: Pick 2 correct + 2 wrong predictions
+model.eval()
+cam_gen = GradCAM(model, model.layer4[-1])
+
+# Find indices
+test_pred = (test_probs >= t_star).astype(int)
+correct_idx = np.where(test_pred == test_labels)[0]
+wrong_idx   = np.where(test_pred != test_labels)[0]
+
+selected = list(correct_idx[:2]) + list(wrong_idx[:2])
+
+fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+for k, idx in enumerate(selected):
+    row = test_df.iloc[idx]
+    img = Image.open(row['file']).convert('L')
+    x = val_tf(img).unsqueeze(0).to(device)
+
+    cam = cam_gen.generate(x, class_idx=int(test_pred[idx]))
+    img_np = np.array(img.resize((224, 224))) / 255.0
+
+    col = 0 if k < 2 else 2
+    r_idx = k if k < 2 else k - 2
+    axes[r_idx, col].imshow(img_np, cmap='gray')
+    axes[r_idx, col].set_title(
+        f"{'✓' if k<2 else '✗'} True={row['label']} Pred={test_pred[idx]}",
+        fontsize=10)
+    axes[r_idx, col].axis('off')
+    axes[r_idx, col+1].imshow(img_np, cmap='gray')
+    axes[r_idx, col+1].imshow(cam, cmap='jet', alpha=0.5)
+    axes[r_idx, col+1].set_title("Grad-CAM", fontsize=10)
+    axes[r_idx, col+1].axis('off')
+
+plt.tight_layout()
+plt.savefig("gradcam.png", dpi=100)
+plt.show()
